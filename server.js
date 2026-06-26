@@ -1,5 +1,6 @@
 const express = require('express');
 const fs = require('fs');
+const path = require('path');
 // API Key などの環境変数は .env.local から読み込む
 require('dotenv').config({ path: '.env.local' });
 
@@ -22,7 +23,7 @@ const MODEL = MODELS[PROVIDER];
 
 let promptTemplate;
 try {
-    promptTemplate = fs.readFileSync('prompt.md', 'utf8');
+    promptTemplate = fs.readFileSync(path.join(__dirname, 'prompt.md'), 'utf8');
 } catch (error) {
     console.error('Error reading prompt.md:', error);
     process.exit(1);
@@ -31,21 +32,35 @@ try {
 const OPENAI_API_ENDPOINT = 'https://api.openai.com/v1/chat/completions';
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models/';
 
-// public/ 内の .html 一覧を返す（index.html がこの一覧を使ってリンクを表示する）
-app.get('/api/pages', (req, res) => {
-    const files = fs.readdirSync('public')
-        .filter(name => name.endsWith('.html') && name !== 'index.html');
-    res.json(files);
+app.get('/api/reviews', async (req, res) => {
+    try {
+        const courseName = String(req.query.courseName || '').trim();
+        const schoolName = String(req.query.schoolName || '').trim();
+
+        if (!courseName) {
+            return res.status(400).json({ error: 'courseName is required' });
+        }
+
+        const reviews = await searchCourseReviews(courseName, schoolName);
+        res.json({
+            courseName,
+            schoolName,
+            reviews,
+        });
+    } catch (error) {
+        console.error('Review Search Error:', error);
+        res.status(500).json({ error: 'Failed to search course reviews. Please paste reviews manually.' });
+    }
 });
 
-// 問題数の上限（過剰なリクエストでトークンを浪費しないようにする）
+// 分析件数の上限（過剰なリクエストでトークンを浪費しないようにする）
 const MAX_COUNT = 20;
 
 app.post('/api/', async (req, res) => {
     try {
         // title と、変数置換に使うその他のキーを受け取る
         // （prompt.md がプロンプトを定義するので、リクエストでの上書きは許可しない）
-        const { title = 'Generated Content', ...variables } = req.body;
+        const { title = '講義レビュー分析', ...variables } = req.body;
 
         // count が指定されている場合は 1〜MAX_COUNT の範囲に収める
         if (variables.count !== undefined) {
@@ -72,6 +87,7 @@ app.post('/api/', async (req, res) => {
         res.json({
             title: title,
             data: result,
+            rawData: JSON.stringify(result),
         });
 
     } catch (error) {
@@ -168,6 +184,130 @@ function extractArray(responseText) {
         throw new Error('No array found in the LLM response object.');
     }
     return arrayData;
+}
+
+async function searchCourseReviews(courseName, schoolName) {
+    const terms = [
+        schoolName,
+        courseName,
+        '講義',
+        '口コミ',
+        '授業評価',
+        'シラバス',
+    ].filter(Boolean).join(' ');
+
+    const url = new URL('https://html.duckduckgo.com/html/');
+    url.searchParams.set('q', terms);
+
+    const response = await fetch(url, {
+        headers: {
+            'User-Agent': 'generic-webapi-course-review/1.0',
+        },
+    });
+
+    if (!response.ok) {
+        throw new Error(`Review search failed: ${response.status}`);
+    }
+
+    const html = await response.text();
+    const results = parseSearchResults(html).slice(0, 5);
+    return Promise.all(results.map((result, index) => {
+        return index < 3 ? enrichSearchResult(result) : result;
+    }));
+}
+
+async function enrichSearchResult(result) {
+    if (result.snippet && result.snippet.length > 80) {
+        return result;
+    }
+
+    const pageText = await fetchPageSummary(result.link);
+    return {
+        ...result,
+        snippet: pageText || result.snippet,
+    };
+}
+
+async function fetchPageSummary(link) {
+    try {
+        const response = await fetch(link, {
+            headers: {
+                'User-Agent': 'generic-webapi-course-review/1.0',
+            },
+            signal: AbortSignal.timeout(5000),
+        });
+
+        if (!response.ok) {
+            return '';
+        }
+
+        const contentType = response.headers.get('content-type') || '';
+        if (!contentType.includes('text/html') && !contentType.includes('text/plain')) {
+            return '';
+        }
+
+        const html = await response.text();
+        return stripHtml(decodeXml(html
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')))
+            .slice(0, 900);
+    } catch (error) {
+        return '';
+    }
+}
+
+function parseSearchResults(html) {
+    const blocks = html.match(/<div class="result[\s\S]*?(?=<div class="result|\s*<\/body>)/g) || [];
+
+    return blocks.map((block) => {
+        const titleMatch = block.match(/class="result__a" href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/);
+        const snippetMatch = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/)
+            || block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/div>/);
+
+        if (!titleMatch) {
+            return null;
+        }
+
+        const link = normalizeSearchUrl(decodeXml(titleMatch[1]));
+        const title = stripHtml(decodeXml(titleMatch[2]));
+        const snippet = snippetMatch ? stripHtml(decodeXml(snippetMatch[1])) : '';
+
+        return {
+            title,
+            snippet,
+            link,
+        };
+    }).filter(result => result && result.title && result.link);
+}
+
+function normalizeSearchUrl(value) {
+    const withProtocol = value.startsWith('//') ? `https:${value}` : value;
+
+    try {
+        const url = new URL(withProtocol);
+        const redirected = url.searchParams.get('uddg');
+        return redirected ? decodeURIComponent(redirected) : withProtocol;
+    } catch (error) {
+        return withProtocol;
+    }
+}
+
+function stripHtml(value) {
+    return value
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function decodeXml(value) {
+    return value
+        .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
 }
 
 app.listen(PORT, () => {

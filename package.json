@@ -1,8 +1,11 @@
 {
   "name": "generic-webapi",
   "version": "1.0.0",
-  "description": "Generic Web API for LLM integration",
+  "description": "Senpai-style course review analyzer powered by LLM JSON output",
   "main": "server.js",
+  "engines": {
+    "node": ">=20.0.0 <22.0.0"
+  },
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js"
@@ -15,7 +18,9 @@
     "nodemon": "^3.0.2"
   },
   "keywords": [
-    "api",
+    "course-review",
+    "syllabus",
+    "student-reviews",
     "llm",
     "openai",
     "gemini"
